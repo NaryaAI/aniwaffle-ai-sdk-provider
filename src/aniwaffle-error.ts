@@ -11,7 +11,7 @@ import {
 import { z } from 'zod/v4';
 
 const MAX_ERROR_BYTES = 64 * 1024;
-const MAX_DETAIL_LENGTH = 1000;
+const MAX_DETAIL_LENGTH = 500;
 
 // https://aniwaffle.com/docs/errors
 export const aniwaffleErrorDataSchema = lazySchema(() =>
@@ -33,20 +33,34 @@ export type AniwaffleErrorData = {
   retryable?: boolean;
 };
 
-/** Reads an Aniwaffle error body or stream event. */
+/** The key or token in request headers, to keep out of error messages. */
+export function getSecrets(
+  headers: Record<string, string | undefined>,
+): string[] {
+  const secret = headers.authorization?.replace(/^Bearer /i, '');
+  return secret ? [secret] : [];
+}
+
+/** Reads an Aniwaffle error body or stream event, without the secrets. */
 export async function parseErrorData(
   value: unknown,
+  secrets: string[],
 ): Promise<AniwaffleErrorData | undefined> {
   const parsed = await safeValidateTypes({
     value,
     schema: aniwaffleErrorDataSchema,
   });
   if (!parsed.success) return undefined;
+
+  const clean = (text: string, maxLength: number) => {
+    for (const secret of secrets) text = text.replaceAll(secret, '[hidden]');
+    return text.replace(/\p{Cc}+/gu, ' ').slice(0, maxLength);
+  };
   const { code, detail, request_id, retryable } = parsed.value;
   return {
-    code: code.slice(0, 100),
-    ...(detail && { detail: detail.slice(0, MAX_DETAIL_LENGTH) }),
-    ...(request_id && { requestId: request_id.slice(0, 100) }),
+    code: clean(code, 100),
+    ...(detail && { detail: clean(detail, MAX_DETAIL_LENGTH) }),
+    ...(request_id && { requestId: clean(request_id, 100) }),
     ...(retryable != null && { retryable }),
   };
 }
@@ -58,36 +72,46 @@ export function errorMessage(data: AniwaffleErrorData): string {
   return `${data.detail ?? 'Aniwaffle could not complete the request.'} (${reference})`;
 }
 
-export const aniwaffleFailedResponseHandler: ResponseHandler<
-  APICallError
-> = async ({ response, url, requestBodyValues }) => {
-  let data: AniwaffleErrorData | undefined;
-  try {
-    const bytes = await readResponseWithSizeLimit({
-      response,
-      url,
-      maxBytes: MAX_ERROR_BYTES,
-    });
-    const body = await safeParseJSON({ text: new TextDecoder().decode(bytes) });
-    data = body.success ? await parseErrorData(body.value) : undefined;
-  } catch {
-    // Too large or cut off: the status still says what happened.
-  }
+function statusMessage(status: number): string {
+  const hint =
+    status >= 300 && status < 400
+      ? ' This is a redirect, and the provider does not follow redirects. Check baseURL.'
+      : status === 404 || status === 405
+        ? ' Check that baseURL ends with /v1.'
+        : '';
+  return `Aniwaffle returned HTTP ${status}.${hint}`;
+}
 
-  const responseHeaders = extractResponseHeaders(response);
-  return {
-    responseHeaders,
-    value: new APICallError({
-      message: data
-        ? errorMessage(data)
-        : `Aniwaffle returned HTTP ${response.status}.`,
-      url,
-      requestBodyValues,
-      statusCode: response.status,
+export const createFailedResponseHandler =
+  (secrets: string[]): ResponseHandler<APICallError> =>
+  async ({ response, url, requestBodyValues }) => {
+    let data: AniwaffleErrorData | undefined;
+    try {
+      const bytes = await readResponseWithSizeLimit({
+        response,
+        url,
+        maxBytes: MAX_ERROR_BYTES,
+      });
+      const body = await safeParseJSON({
+        text: new TextDecoder().decode(bytes),
+      });
+      if (body.success) data = await parseErrorData(body.value, secrets);
+    } catch {
+      // Too large or cut off: the status still says what happened.
+    }
+
+    const responseHeaders = extractResponseHeaders(response);
+    return {
       responseHeaders,
-      data,
-      // Without an answer from the API, the AI SDK decides by status.
-      ...(data?.retryable != null && { isRetryable: data.retryable }),
-    }),
+      value: new APICallError({
+        message: data ? errorMessage(data) : statusMessage(response.status),
+        url,
+        requestBodyValues,
+        statusCode: response.status,
+        responseHeaders,
+        data,
+        // Without an answer from the API, the AI SDK decides by status.
+        ...(data?.retryable != null && { isRetryable: data.retryable }),
+      }),
+    };
   };
-};

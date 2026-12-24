@@ -1,9 +1,9 @@
 import { APICallError } from '@ai-sdk/provider';
 import { describe, expect, it } from 'vitest';
-import { aniwaffleFailedResponseHandler } from './aniwaffle-error';
+import { createFailedResponseHandler } from './aniwaffle-error';
 
 async function handle(status: number, body: unknown) {
-  const { value } = await aniwaffleFailedResponseHandler({
+  const { value } = await createFailedResponseHandler(['secret-key'])({
     response: new Response(
       typeof body === 'string' ? body : JSON.stringify(body),
       { status },
@@ -15,7 +15,7 @@ async function handle(status: number, body: unknown) {
   return value;
 }
 
-describe('aniwaffleFailedResponseHandler', () => {
+describe('createFailedResponseHandler', () => {
   it('should show the detail, code and request id', async () => {
     const error = await handle(400, {
       event: 'error',
@@ -50,7 +50,31 @@ describe('aniwaffleFailedResponseHandler', () => {
   it('should shorten a long detail', async () => {
     const error = await handle(400, { code: 'a', detail: 'x'.repeat(5000) });
 
-    expect(error.message.length).toBeLessThan(1100);
+    expect(error.message).toBe(`${'x'.repeat(500)} (a)`);
+  });
+
+  it('should hide the key and control characters', async () => {
+    const error = await handle(400, {
+      code: 'secret-key',
+      detail: 'Bad\u001b[31m key\r\nsecret-key.',
+      request_id: 'rq_secret-key',
+    });
+
+    expect(error.message).toBe(
+      'Bad [31m key [hidden]. ([hidden], request rq_[hidden])',
+    );
+    expect(JSON.stringify(error)).not.toContain('secret-key');
+  });
+
+  it.each([
+    [307, /does not follow redirects/],
+    [404, /baseURL ends with \/v1/],
+    [405, /baseURL ends with \/v1/],
+  ])('should say what to check after HTTP %i', async (status, message) => {
+    const error = await handle(status, '');
+
+    expect(error.message).toMatch(message);
+    expect(error.isRetryable).toBe(false);
   });
 
   it.each([

@@ -2,7 +2,6 @@ import { APICallError } from '@ai-sdk/provider';
 import { experimental_streamSpeech as streamSpeech } from 'ai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createAniwaffle } from './aniwaffle-provider';
-import { takeSentences } from './aniwaffle-speech-stream';
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -118,25 +117,52 @@ describe('AniwaffleSpeechModel.doStream', () => {
     ]);
   });
 
-  it('should find sentence ends', () => {
-    const cases: [string, string][] = [
-      ['おはよう。元', 'おはよう。'],
-      ['「行くよ！」と', '「行くよ！」'],
-      ['It costs 3.', ''],
-      ['It costs 3.5 now. Ok', 'It costs 3.5 now. '],
-      ['<sad>Oh. ', ''],
-      ['<sad>Oh.</sad> [sighing', ''],
-      ['<sad>Oh!</sad> [sighing', '<sad>Oh!</sad> '],
-      ['Press \\<b> now! Then', 'Press \\<b> now! '],
-      ['…', ''],
-      ['[laughing]\n', '[laughing]\n'],
-    ];
-    for (const [text, ready] of cases) {
-      expect(takeSentences(text)).toStrictEqual({
-        ready,
-        rest: text.slice(ready.length),
-      });
-    }
+  it('should speak the last words when no punctuation ends them', async () => {
+    const { audioStream } = streamSpeech({
+      model,
+      text: slowly('One! ', 'Last ', 'words'),
+    });
+    await Array.fromAsync(audioStream);
+    expect(sentText()).toStrictEqual([
+      'start',
+      'One! ',
+      'flush',
+      'Last words',
+      'stop',
+    ]);
+  });
+
+  it('should speak links as their words, also when they arrive in pieces', async () => {
+    const { audioStream } = streamSpeech({
+      model,
+      text: slowly('See [the ', 'guide!](h', 'ttp://a.b/?c) ', 'ok [1]'),
+    });
+    await Array.fromAsync(audioStream);
+    expect(sentText()).toStrictEqual([
+      'start',
+      'See the guide! ok \\[1]',
+      'stop',
+    ]);
+  });
+
+  it('should name itself when it asks for a stream token', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+      Response.json({ token: 'short-lived' }),
+    );
+    const { audioStream } = streamSpeech({
+      model: createAniwaffle({ apiKey: 'test-key', fetch }).speech(
+        'waffle:0.1-preview',
+      ),
+      text: 'Hi',
+    });
+    await Array.fromAsync(audioStream);
+
+    const [url, init] = fetch.mock.calls[0]!;
+    expect(url).toBe('https://aniwaffle.com/v1/tts/stream-tokens');
+    expect(new Headers(init!.headers).get('x-aniwaffle-client')).toMatch(
+      /^ai-sdk\/\d/,
+    );
+    expect(init!.redirect).toBe('manual');
   });
 
   it('should show the reason the API gives', async () => {
@@ -147,7 +173,7 @@ describe('AniwaffleSpeechModel.doStream', () => {
         request_id: 'rq_2',
         code: 'invalid_voice',
         retryable: false,
-        detail: 'No such voice.',
+        detail: 'No such voice for test-key, short-lived.',
       });
     };
     const { audioStream } = streamSpeech({
@@ -157,9 +183,11 @@ describe('AniwaffleSpeechModel.doStream', () => {
     });
     const error = await Array.fromAsync(audioStream).catch(error => error);
     expect(APICallError.isInstance(error)).toBe(true);
-    expect(error.message).toBe('No such voice. (invalid_voice, request rq_2)');
+    expect(error.message).toBe(
+      'No such voice for [hidden], [hidden]. (invalid_voice, request rq_2)',
+    );
     expect(error.isRetryable).toBe(false);
-    expect(JSON.stringify(error)).not.toContain('short-lived');
+    expect(JSON.stringify(error)).not.toMatch(/short-lived|test-key/);
     expect(FakeSocket.last.closed).toBe(true);
   });
 
@@ -171,6 +199,132 @@ describe('AniwaffleSpeechModel.doStream', () => {
     await expect(Array.fromAsync(audioStream)).rejects.toThrow(
       /closed before it finished \(code 1006\)/,
     );
+  });
+
+  it.each([
+    ['text that is not json', 'hello', /cannot be read/],
+    ['null', 'null', /cannot be read/],
+    ['audio without data', '{"event":"audio"}', /audio that cannot be read/],
+    ['an end without audio', '{"event":"finish"}', /without any audio/],
+  ])('should fail on %s', async (_, data, message) => {
+    FakeSocket.reply = (event, socket) => {
+      if (event.event === 'stop') socket.onmessage({ data });
+    };
+    const { audioStream } = streamSpeech({ model, text: 'Hi' });
+
+    await expect(Array.fromAsync(audioStream)).rejects.toThrow(message);
+    expect(FakeSocket.last.closed).toBe(true);
+  });
+
+  it('should ignore events it does not know', async () => {
+    FakeSocket.reply = (event, socket) => {
+      if (event.event === 'stop') socket.emit({ event: 'new_event' });
+      speakAndFinish(event, socket);
+    };
+    const { audioStream } = streamSpeech({ model, text: 'Hi' });
+
+    expect(await Array.fromAsync(audioStream)).toHaveLength(1);
+  });
+
+  it('should refuse more text than one stream may have', async () => {
+    const { audioStream } = streamSpeech({
+      model,
+      text: slowly('a'.repeat(20_000), 'a'),
+    });
+
+    await expect(Array.fromAsync(audioStream)).rejects.toThrow(
+      /up to 20000 characters per stream/,
+    );
+    expect(FakeSocket.last.closed).toBe(true);
+  });
+
+  describe('deadlines', () => {
+    const textStream = (text: string, isComplete: boolean) =>
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue({ type: 'text', text });
+          if (isComplete) controller.close();
+        },
+      });
+    const read = async (stream: ReadableStream) => {
+      const reader = stream.getReader();
+      while (!(await reader.read()).done);
+    };
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('should fail when the socket never opens', async () => {
+      vi.stubGlobal(
+        'WebSocket',
+        class extends FakeSocket {
+          constructor(url: URL) {
+            super(url);
+            Object.defineProperty(this, 'onopen', { set() {} });
+          }
+        },
+      );
+      const { stream } = await model.doStream({ text: textStream('Hi', true) });
+      const result = read(stream).catch(error => error);
+      await vi.advanceTimersByTimeAsync(30_000);
+
+      expect((await result).message).toMatch(/did not open within 30 seconds/);
+      expect(FakeSocket.last.closed).toBe(true);
+    });
+
+    it('should fail when the server never answers', async () => {
+      FakeSocket.reply = () => {};
+      const { stream } = await model.doStream({ text: textStream('Hi', true) });
+      const result = read(stream).catch(error => error);
+      await vi.advanceTimersByTimeAsync(61_000);
+
+      expect((await result)?.message).toMatch(/sent nothing for 60 seconds/);
+    });
+
+    it('should fail when the server falls silent after the text', async () => {
+      FakeSocket.reply = (event, socket) => {
+        if (event.event !== 'stop') return;
+        const audio = { event: 'audio', format: 'pcm_24000', audio: 'AQID' };
+        setTimeout(() => socket.emit(audio), 50_000);
+      };
+      let error: Error | undefined;
+      const { stream } = await model.doStream({ text: textStream('Hi', true) });
+      read(stream).catch(reason => (error = reason));
+
+      await vi.advanceTimersByTimeAsync(100_000);
+      expect(error).toBeUndefined(); // the audio after 50 s restarted the wait
+      await vi.advanceTimersByTimeAsync(11_000);
+      expect(error?.message).toMatch(/sent nothing for 60 seconds/);
+      expect(FakeSocket.last.closed).toBe(true);
+    });
+
+    it('should wait as long as the text is still being written', async () => {
+      const { stream } = await model.doStream({
+        text: textStream('Hi. ', false),
+      });
+      const ended = vi.fn();
+      read(stream).then(ended, ended);
+
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(ended).not.toHaveBeenCalled();
+      expect(sentText()).toStrictEqual(['start', 'Hi. ', 'flush']);
+    });
+  });
+
+  it('should report a refused format at once when the text source hangs', async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+
+    await expect(
+      model.doStream({
+        text: new ReadableStream({ cancel }),
+        outputFormat: { type: 'audio/mpeg' },
+      }),
+    ).rejects.toThrow(/cannot stream/);
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 
   it('should stop the connection and the text source on abort and on cancel', async () => {
@@ -217,6 +371,13 @@ describe('AniwaffleSpeechModel.doStream', () => {
     await expect(Array.fromAsync(mp3.audioStream)).rejects.toThrow(
       /cannot stream/,
     );
+
+    await expect(
+      model.doStream({
+        text: new ReadableStream(),
+        outputFormat: 'pcm' as never,
+      }),
+    ).rejects.toThrow('Aniwaffle cannot stream "pcm"');
 
     const dialogue = streamSpeech({
       model,

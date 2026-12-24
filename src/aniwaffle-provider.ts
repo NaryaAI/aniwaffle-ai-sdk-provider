@@ -6,11 +6,8 @@ import {
   type WithProviderOptions,
 } from '@ai-sdk/provider';
 import {
-  createJsonResponseHandler,
   getFromApi,
   lazySchema,
-  loadApiKey,
-  resolveWith,
   withoutTrailingSlash,
   withUserAgentSuffix,
   zodSchema,
@@ -18,7 +15,9 @@ import {
   type Resolvable,
 } from '@ai-sdk/provider-utils';
 import { z } from 'zod/v4';
-import { aniwaffleFailedResponseHandler } from './aniwaffle-error';
+import { createRequestHeaders, withoutRedirects } from './aniwaffle-config';
+import { createFailedResponseHandler, getSecrets } from './aniwaffle-error';
+import { createJsonResponseHandler } from './aniwaffle-response';
 import { AniwaffleSpeechModel } from './aniwaffle-speech-model';
 import type { AniwaffleSpeechModelOptions } from './aniwaffle-speech-model-options';
 import type { AniwaffleSpeechModelId } from './aniwaffle-speech-options';
@@ -61,9 +60,9 @@ export interface AniwaffleProvider extends ProviderV4 {
   /** Creates a model for speech generation. */
   speechModel(modelId: AniwaffleSpeechModelId): SpeechModel;
 
-  /** Lists the voices your workspace can use. */
+  /** Lists the voices your workspace can use with Aniwaffle's models. */
   listVoices(options?: {
-    abortSignal?: AbortSignal;
+    abortSignal?: AbortSignal | undefined;
   }): Promise<AniwaffleVoice[]>;
 }
 
@@ -73,17 +72,25 @@ export interface AniwaffleProviderSettings {
    * synchronous/asynchronous callback called before each request.
    * Defaults to the `ANIWAFFLE_API_KEY` environment variable.
    */
-  apiKey?: Resolvable<string>;
+  apiKey?: Resolvable<string> | undefined;
 
-  /** Defaults to `https://aniwaffle.com/v1`. For Japan, use `https://jp.aniwaffle.com/v1`. */
-  baseURL?: string;
+  /**
+   * Defaults to `https://aniwaffle.com/v1`. For Japan, use `https://jp.aniwaffle.com/v1`.
+   * Any other address needs `apiKey` as well.
+   */
+  baseURL?: string | undefined;
 
-  /** Custom headers to include in the requests. */
-  headers?: Record<string, string>;
+  /** Custom headers for the HTTP requests. The WebSocket does not send them. */
+  headers?: Record<string, string> | undefined;
 
   /** Custom fetch implementation. Streamed audio uses the global `WebSocket` instead. */
-  fetch?: FetchFunction;
+  fetch?: FetchFunction | undefined;
 }
+
+const MAX_VOICE_LIST_BYTES = 4 * 1024 * 1024;
+
+/** What Aniwaffle's models produce. Voices of other suppliers lack one. */
+const REQUIRED_FORMATS = ['pcm_24000', 'pcm_48000'];
 
 const voicesSchema = lazySchema(() =>
   zodSchema(
@@ -94,6 +101,7 @@ const voicesSchema = lazySchema(() =>
           name: z.string(),
           capabilities: z.array(z.string()).nullish(),
           commercial_use: z.string().nullish(),
+          output_formats: z.array(z.string()).nullish(),
         }),
       ),
     }),
@@ -107,24 +115,16 @@ export function createAniwaffle(
   const baseURL =
     withoutTrailingSlash(options.baseURL) ?? 'https://aniwaffle.com/v1';
 
-  // Read at call time, so importing the default provider never needs a key.
-  const getHeaders = () =>
-    resolveWith(options.apiKey, apiKey => ({
-      Authorization: `Bearer ${loadApiKey({
-        apiKey,
-        environmentVariableName: 'ANIWAFFLE_API_KEY',
-        description: 'Aniwaffle',
-      })}`,
-      'X-Aniwaffle-Client': `ai-sdk/${VERSION}`,
-      ...options.headers,
-    }));
+  const { apiKey, headers, fetch } = options;
+  const getHeaders = createRequestHeaders({ baseURL, apiKey, headers });
+  const isSetInCode = apiKey != null || headers != null;
 
   const createSpeechModel = (modelId: AniwaffleSpeechModelId) =>
     new AniwaffleSpeechModel(modelId, {
       provider: 'aniwaffle.speech',
       baseURL,
-      headers: getHeaders,
-      fetch: options.fetch,
+      headers: isSetInCode ? getHeaders : undefined,
+      fetch,
     });
 
   const provider = function (modelId: AniwaffleSpeechModelId) {
@@ -137,24 +137,39 @@ export function createAniwaffle(
 
   provider.listVoices = async ({
     abortSignal,
-  }: { abortSignal?: AbortSignal } = {}): Promise<AniwaffleVoice[]> => {
+  }: { abortSignal?: AbortSignal | undefined } = {}): Promise<
+    AniwaffleVoice[]
+  > => {
+    const requestHeaders = withUserAgentSuffix(
+      await getHeaders(),
+      `aniwaffle-ai-sdk-provider/${VERSION}`,
+    );
     const { value } = await getFromApi({
       url: `${baseURL}/voices`,
-      headers: withUserAgentSuffix(
-        await getHeaders(),
-        `aniwaffle-ai-sdk-provider/${VERSION}`,
+      headers: requestHeaders,
+      failedResponseHandler: createFailedResponseHandler(
+        getSecrets(requestHeaders),
       ),
-      failedResponseHandler: aniwaffleFailedResponseHandler,
-      successfulResponseHandler: createJsonResponseHandler(voicesSchema),
+      successfulResponseHandler: createJsonResponseHandler(
+        voicesSchema,
+        MAX_VOICE_LIST_BYTES,
+      ),
       abortSignal,
-      fetch: options.fetch,
+      fetch: withoutRedirects(fetch),
+      validateUrl: false,
     });
-    return value.voices.map(voice => ({
-      id: voice.id,
-      name: voice.name,
-      capabilities: voice.capabilities ?? [],
-      commercialUse: voice.commercial_use ?? 'unspecified',
-    }));
+    return value.voices
+      .filter(
+        ({ output_formats: formats }) =>
+          formats == null ||
+          REQUIRED_FORMATS.every(format => formats.includes(format)),
+      )
+      .map(voice => ({
+        id: voice.id,
+        name: voice.name,
+        capabilities: voice.capabilities ?? [],
+        commercialUse: voice.commercial_use ?? 'unspecified',
+      }));
   };
 
   // Required ProviderV4 methods that are not supported

@@ -79,6 +79,12 @@ describe('createAniwaffle', () => {
               commercial_use: 'allowed',
             },
             { id: 'b', name: 'B', extra: 1 },
+            {
+              id: 'c',
+              name: 'C',
+              output_formats: ['pcm_24000', 'pcm_44100', 'pcm_48000'],
+            },
+            { id: 'other', name: 'Other', output_formats: ['pcm_24000'] },
           ],
         },
       };
@@ -86,6 +92,7 @@ describe('createAniwaffle', () => {
       expect(await provider.listVoices()).toStrictEqual([
         { id: 'a', name: 'A', capabilities: ['tts'], commercialUse: 'allowed' },
         { id: 'b', name: 'B', capabilities: [], commercialUse: 'unspecified' },
+        { id: 'c', name: 'C', capabilities: [], commercialUse: 'unspecified' },
       ]);
       expect(server.calls[0]!.requestHeaders.authorization).toBe(
         'Bearer test-api-key',
@@ -93,6 +100,25 @@ describe('createAniwaffle', () => {
       expect(server.calls[0]!.requestUserAgent).toContain(
         'aniwaffle-ai-sdk-provider/0.0.0-test',
       );
+      expect(server.calls[0]!.requestHeaders['x-aniwaffle-client']).toBe(
+        'ai-sdk/0.0.0-test',
+      );
+    });
+
+    it.each([
+      ['a web page', '<html>secret page</html>', /not what Aniwaffle sends/],
+      ['another shape', '{"voices":"secret"}', /not what Aniwaffle sends/],
+      ['a huge list', ' '.repeat(4 * 1024 * 1024 + 1), /larger than 4 MiB/],
+    ])('should refuse %s', async (_, body, message) => {
+      const provider = createAniwaffle({
+        apiKey: 'test-api-key',
+        fetch: async () => new Response(body),
+      });
+
+      const error = await provider.listVoices().catch(error => error);
+
+      expect(error.message).toMatch(message);
+      expect(JSON.stringify(error)).not.toContain('secret');
     });
   });
 });

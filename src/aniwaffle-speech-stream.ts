@@ -10,61 +10,43 @@ import {
 import {
   connectToWebSocket,
   safeParseJSON,
-  waitForWebSocketBufferDrain,
   type WebSocketConnection,
   type WebSocketLike,
 } from '@ai-sdk/provider-utils';
-import type { AniwaffleSpeechRequest } from './aniwaffle-speech-api-types';
 import { errorMessage, parseErrorData } from './aniwaffle-error';
+import { getMaxAudioBytes } from './aniwaffle-response';
+import type { AniwaffleSpeechRequest } from './aniwaffle-speech-api-types';
+import {
+  escapeMarkup,
+  hasSpeech,
+  takeSentences,
+} from './aniwaffle-speech-text';
 
-const MAX_TEXT_EVENT_LENGTH = 20_000;
-
-const SENTENCE_END =
-  /(?:[。！？!?…\n]|\.(?=\s))(?:[」』）)"'”’\s]|<\/[a-z:]+>)*/giu;
-const PAIRED_TAG = /\\.|<(\/?)[a-z][a-z:]*>/giu;
-
-/**
- * Splits off the sentences that can be spoken now. Aniwaffle starts speaking
- * at a `flush`, which needs words to say and every paired tag closed.
- */
-export function takeSentences(text: string): { ready: string; rest: string } {
-  let end = 0;
-  for (const match of text.matchAll(SENTENCE_END)) {
-    const candidate = match.index + match[0].length;
-    const sentences = text.slice(0, candidate);
-    if (!hasOpenTag(sentences) && hasSpeech(sentences)) end = candidate;
-  }
-  return { ready: text.slice(0, end), rest: text.slice(end) };
-}
-
-function hasOpenTag(text: string): boolean {
-  let depth = 0;
-  for (const match of text.matchAll(PAIRED_TAG)) {
-    if (match[1] != null) depth += match[1] === '/' ? -1 : 1;
-  }
-  return depth > 0;
-}
-
-/** Whether there is a word or a sound tag, not only spaces and punctuation. */
-function hasSpeech(text: string): boolean {
-  return /[\p{L}\p{N}]/u.test(text.replace(/<\/?[a-z:]+>/giu, ''));
-}
+const MAX_TEXT_LENGTH = 20_000; // for the whole stream, on every plan
+const CONNECT_TIMEOUT_MS = 30_000;
+const SILENCE_TIMEOUT_MS = 60_000;
 
 /** Whether another part, or the end, is already waiting in the text stream. */
-function isSettled(read: Promise<unknown>): Promise<boolean> {
-  return Promise.race([
+async function isSettled(read: Promise<unknown>): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const settled = await Promise.race([
     read.then(
       () => true,
       () => true,
     ),
-    new Promise<boolean>(resolve => setTimeout(() => resolve(false), 0)),
+    new Promise<boolean>(resolve => {
+      timer = setTimeout(() => resolve(false), 0);
+    }),
   ]);
+  clearTimeout(timer);
+  return settled;
 }
 
 /** Speaks a text stream over https://aniwaffle.com/docs/api-tts-stream */
 export function createAniwaffleSpeechStream({
   url,
   token,
+  secrets,
   request,
   text,
   voice,
@@ -74,6 +56,8 @@ export function createAniwaffleSpeechStream({
 }: {
   url: URL;
   token: string;
+  /** Kept out of error messages, like the token. */
+  secrets: string[];
   request: AniwaffleSpeechRequest;
   text: ReadableStream<SpeechModelV4StreamTextPart>;
   voice: string;
@@ -83,12 +67,14 @@ export function createAniwaffleSpeechStream({
 }): ReadableStream<SpeechModelV4StreamPart> {
   const reader = text.getReader();
   let connection: WebSocketConnection | undefined;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
   let finished = false;
 
   /** Returns false when the stream had already ended. */
   const end = (closeCode?: number): boolean => {
     if (finished) return false;
     finished = true;
+    clearTimeout(deadline);
     void reader.cancel().catch(() => {});
     connection?.close(closeCode);
     return true;
@@ -113,27 +99,35 @@ export function createAniwaffleSpeechStream({
             data,
           }),
         );
+      const failAfter = (milliseconds: number, message: string) => {
+        clearTimeout(deadline);
+        deadline = setTimeout(() => failCall(message, true), milliseconds);
+      };
 
       let usage: JSONObject | undefined;
+      let audioLength = 0;
+      const maxAudioLength = (getMaxAudioBytes(request.output_format) * 4) / 3; // as base64
+
+      // While text is still being written, a pause can take any time. Once all
+      // of it is sent, Aniwaffle has to keep answering.
+      let isTextSent = false;
+      const expectAnswer = () =>
+        failAfter(
+          SILENCE_TIMEOUT_MS,
+          `Aniwaffle sent nothing for ${SILENCE_TIMEOUT_MS / 1000} seconds.`,
+        );
 
       const sendText = async (socket: WebSocketLike) => {
-        const send = async (event: Record<string, unknown>) => {
-          if (finished) return;
+        const send = (event: Record<string, unknown>) =>
           socket.send(JSON.stringify(event));
-          await waitForWebSocketBufferDrain(socket, { abortSignal });
-        };
-        const speak = async (words: string) => {
-          for (let i = 0; i < words.length; i += MAX_TEXT_EVENT_LENGTH) {
-            await send({
-              event: 'text',
-              text: words.slice(i, i + MAX_TEXT_EVENT_LENGTH),
-            });
-          }
+        const speak = (words: string) => {
+          if (words) send({ event: 'text', text: escapeMarkup(words) });
         };
 
-        await send({ event: 'start', request });
+        send({ event: 'start', request });
 
         let waiting = '';
+        let length = 0;
         let spoke = false;
         let read = reader.read();
         for (;;) {
@@ -146,48 +140,85 @@ export function createAniwaffleSpeechStream({
               message: `Aniwaffle speaks one voice per stream ("${voice}"), but a text part asks for "${value.voice}".`,
             });
           }
+          length += value.text.length;
+          if (length > MAX_TEXT_LENGTH) {
+            throw new InvalidArgumentError({
+              argument: 'text',
+              message: `Aniwaffle speaks up to ${MAX_TEXT_LENGTH} characters per stream. Start another stream for more text.`,
+            });
+          }
           waiting += value.text;
           read = reader.read();
           // Text that is already complete is spoken in one piece, which sounds
           // more natural than separate sentences.
           if (await isSettled(read)) continue;
+          if (finished) return;
 
           const { ready, rest } = takeSentences(waiting);
           if (ready) {
-            await speak(ready);
-            await send({ event: 'flush' });
+            speak(ready);
+            send({ event: 'flush' });
             spoke = true;
             waiting = rest;
           }
         }
 
         // A last bit without words, such as a line break, would fail the stream.
-        if (!spoke || hasSpeech(waiting)) await speak(waiting);
-        await send({ event: 'stop' });
+        if (!spoke || hasSpeech(waiting)) speak(waiting);
+        isTextSent = true;
+        expectAnswer();
+        send({ event: 'stop' });
       };
 
       const connectUrl = new URL(url);
       connectUrl.searchParams.set('token', token);
 
+      failAfter(
+        CONNECT_TIMEOUT_MS,
+        `The Aniwaffle stream did not open within ${CONNECT_TIMEOUT_MS / 1000} seconds.`,
+      );
       connection = connectToWebSocket({
         url: connectUrl,
         abortSignal,
         onAbort: fail,
         onOpen: socket => {
+          if (finished) return;
+          clearTimeout(deadline);
           controller.enqueue({ type: 'stream-start', warnings });
           sendText(socket).catch(fail);
         },
         onMessageText: async message => {
           if (finished) return;
+          if (isTextSent) expectAnswer();
           const parsed = await safeParseJSON({ text: message });
-          if (finished || !parsed.success) return;
-          const event = parsed.value as Record<string, any>;
-          if (includeRawChunks) {
+          if (finished) return;
+          const event = (parsed.success ? parsed.value : undefined) as
+            | Record<string, any>
+            | null
+            | undefined;
+          if (typeof event?.event !== 'string') {
+            failCall('Aniwaffle sent a message that cannot be read.', false);
+            return;
+          }
+          // An error arrives as the error of the stream, without secrets.
+          if (includeRawChunks && event.event !== 'error') {
             controller.enqueue({ type: 'raw', rawValue: event });
           }
 
           switch (event.event) {
             case 'audio':
+              if (
+                typeof event.audio !== 'string' ||
+                typeof event.format !== 'string'
+              ) {
+                failCall('Aniwaffle sent audio that cannot be read.', false);
+                break;
+              }
+              audioLength += event.audio.length;
+              if (audioLength > maxAudioLength) {
+                failCall('Aniwaffle sent more audio than expected.', false);
+                break;
+              }
               controller.enqueue({
                 type: 'audio',
                 audio: event.audio,
@@ -204,7 +235,7 @@ export function createAniwaffleSpeechStream({
               break;
 
             case 'error': {
-              const data = await parseErrorData(event);
+              const data = await parseErrorData(event, [token, ...secrets]);
               failCall(
                 data ? errorMessage(data) : 'The Aniwaffle stream failed.',
                 data?.retryable ?? false,
@@ -214,6 +245,10 @@ export function createAniwaffleSpeechStream({
             }
 
             case 'finish':
+              if (audioLength === 0) {
+                failCall('Aniwaffle finished without any audio.', false);
+                break;
+              }
               controller.enqueue({
                 type: 'finish',
                 usage: {
@@ -224,7 +259,9 @@ export function createAniwaffleSpeechStream({
                 },
                 providerMetadata: {
                   aniwaffle: {
-                    requestId: event.request_id,
+                    ...(typeof event.request_id === 'string' && {
+                      requestId: event.request_id,
+                    }),
                     ...(typeof usage?.audio_ms === 'number' && {
                       audioDurationMs: usage.audio_ms,
                     }),

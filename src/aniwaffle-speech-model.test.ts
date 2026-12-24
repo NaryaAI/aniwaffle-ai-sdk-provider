@@ -4,7 +4,7 @@ import {
 } from '@ai-sdk/provider-utils';
 import { createTestServer } from '@ai-sdk/test-server/with-vitest';
 import { generateSpeech } from 'ai';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createAniwaffle } from './aniwaffle-provider';
 import { AniwaffleSpeechModel } from './aniwaffle-speech-model';
 
@@ -36,6 +36,10 @@ function prepareAudioResponse(
   return audio;
 }
 
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
 describe('AniwaffleSpeechModel', () => {
   describe('doGenerate', () => {
     it('should speak mp3 with the default voice and keep tags in the text', async () => {
@@ -51,6 +55,32 @@ describe('AniwaffleSpeechModel', () => {
         voice: 'builtin_voice_068',
         input: text,
         response_format: 'mp3',
+      });
+    });
+
+    it('should request wav', async () => {
+      prepareAudioResponse(SPEECH_URL, { 'content-type': 'audio/wav' });
+
+      const { warnings } = await model.doGenerate({
+        text: 'Hi',
+        outputFormat: 'WAV',
+      });
+
+      expect(warnings).toStrictEqual([]);
+      expect(await server.calls[0]!.requestBodyJson).toMatchObject({
+        response_format: 'wav',
+      });
+    });
+
+    it('should speak brackets that are not tags', async () => {
+      prepareAudioResponse(SPEECH_URL);
+
+      await model.doGenerate({
+        text: 'Press [Enter]. <happy>Done!</happy>',
+      });
+
+      expect(await server.calls[0]!.requestBodyJson).toMatchObject({
+        input: 'Press \\[Enter]. <happy>Done!</happy>',
       });
     });
 
@@ -151,15 +181,36 @@ describe('AniwaffleSpeechModel', () => {
       ]);
     });
 
-    it('should refuse invalid provider options', async () => {
-      await expect(
-        model.doGenerate({
-          text: 'Hi',
-          providerOptions: { aniwaffle: { realtime: 'yes' as never } },
-        }),
-      ).rejects.toThrow(/invalid aniwaffle provider options/);
-      expect(server.calls).toHaveLength(0);
+    it('should warn about an unknown provider option', async () => {
+      prepareAudioResponse(TTS_URL);
+
+      const { warnings } = await model.doGenerate({
+        text: 'Hi',
+        outputFormat: 'pcm',
+        providerOptions: { aniwaffle: { realTime: true } },
+      });
+
+      expect(warnings).toStrictEqual([
+        {
+          type: 'unsupported',
+          feature: 'providerOptions.aniwaffle.realTime',
+          details:
+            'Unknown option. The options are realtime, contextId, partnerSessionId.',
+        },
+      ]);
     });
+
+    it.each([{ realtime: 'yes' }, { contextId: 'x'.repeat(201) }])(
+      'should refuse invalid provider options and name the limits',
+      async aniwaffle => {
+        await expect(
+          model.doGenerate({ text: 'Hi', providerOptions: { aniwaffle } }),
+        ).rejects.toThrow(
+          /invalid aniwaffle provider options.*contextId has up to 200/,
+        );
+        expect(server.calls).toHaveLength(0);
+      },
+    );
 
     it('should return metadata from the response headers', async () => {
       prepareAudioResponse(SPEECH_URL, {
@@ -191,6 +242,7 @@ describe('AniwaffleSpeechModel', () => {
       const model = new AniwaffleSpeechModel('waffle:0.1-preview', {
         provider: 'test-provider',
         baseURL: 'https://aniwaffle.com/v1',
+        headers: async () => ({}),
         _internal: { currentDate: () => testDate },
       });
 
@@ -202,6 +254,64 @@ describe('AniwaffleSpeechModel', () => {
         modelId: 'waffle:0.1-preview',
         headers: { 'x-request-id': 'rq_1' },
       });
+    });
+
+    it.each([
+      ['a web page', 'text/html', '<html>secret</html>', /not audio/],
+      ['json', 'application/json', '{"a":"secret"}', /not audio/],
+      ['an empty file', 'audio/mpeg', '', /no audio/],
+    ])('should refuse %s', async (_, type, body, message) => {
+      const provider = createAniwaffle({
+        apiKey: 'test-api-key',
+        fetch: async () =>
+          new Response(body, { headers: { 'content-type': type } }),
+      });
+
+      const error = await Promise.resolve(
+        provider.speech('waffle:0.1-preview').doGenerate({ text: 'Hi' }),
+      ).catch(error => error);
+
+      expect(error.message).toMatch(message);
+      expect(JSON.stringify(error)).not.toContain('secret');
+    });
+
+    it.each([
+      ['mp3', 200],
+      ['wav', 1024],
+    ])('should limit the size of %s', async (outputFormat, mebibytes) => {
+      const provider = createAniwaffle({
+        apiKey: 'test-api-key',
+        fetch: async () =>
+          new Response('x', {
+            headers: {
+              'content-type': 'audio/mpeg',
+              'content-length': String(mebibytes * 1024 * 1024 + 1),
+            },
+          }),
+      });
+
+      await expect(
+        provider
+          .speech('waffle:0.1-preview')
+          .doGenerate({ text: 'Hi', outputFormat }),
+      ).rejects.toThrow(`larger than ${mebibytes} MiB`);
+    });
+
+    it('should refuse a redirect', async () => {
+      const fetch = vi.fn<typeof globalThis.fetch>(
+        async () =>
+          new Response(null, {
+            status: 307,
+            headers: { location: 'https://other.example' },
+          }),
+      );
+      const provider = createAniwaffle({ apiKey: 'test-api-key', fetch });
+
+      await expect(
+        provider.speech('waffle:0.1-preview').doGenerate({ text: 'Hi' }),
+      ).rejects.toThrow(/does not follow redirects/);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(fetch.mock.calls[0]![1]!.redirect).toBe('manual');
     });
 
     it('should not send a request that is already aborted', async () => {
@@ -229,7 +339,11 @@ describe('AniwaffleSpeechModel', () => {
           headers: { 'retry-after-ms': '1' },
           body: JSON.stringify({ code: 'rate_limited', retryable: true }),
         },
-        { type: 'binary', body: Buffer.from([0xff, 0xfb, 0x90, 0x64]) },
+        {
+          type: 'binary',
+          headers: { 'content-type': 'audio/mpeg' },
+          body: Buffer.from([0xff, 0xfb, 0x90, 0x64]),
+        },
       ];
 
       await generateSpeech({ model, text: 'Hi' });
@@ -252,26 +366,50 @@ describe('AniwaffleSpeechModel', () => {
   });
 
   describe('workflow serialization', () => {
-    it('should speak after a round trip through JSON', async () => {
+    it('should store no key and use the current one after restoring', async () => {
       prepareAudioResponse(SPEECH_URL);
-      const model = createAniwaffle({
-        apiKey: 'test-api-key',
-        fetch: globalThis.fetch,
-      }).speech('waffle:0.1-preview') as AniwaffleSpeechModel;
+      vi.stubEnv('ANIWAFFLE_API_KEY', 'old-key');
+      const model = createAniwaffle({ fetch: globalThis.fetch }).speech(
+        'waffle:0.1-preview',
+      ) as AniwaffleSpeechModel;
 
-      const serialized = AniwaffleSpeechModel[WORKFLOW_SERIALIZE](model);
-      expect(serialized.config.fetch).toBeUndefined();
+      const stored = JSON.stringify(
+        AniwaffleSpeechModel[WORKFLOW_SERIALIZE](model),
+      );
+      expect(JSON.parse(stored)).toStrictEqual({
+        modelId: 'waffle:0.1-preview',
+        config: {
+          provider: 'aniwaffle.speech',
+          baseURL: 'https://aniwaffle.com/v1',
+        },
+      });
 
+      vi.stubEnv('ANIWAFFLE_API_KEY', 'new-key');
       const restored = AniwaffleSpeechModel[WORKFLOW_DESERIALIZE](
-        JSON.parse(JSON.stringify(serialized)),
+        JSON.parse(stored),
       );
       await restored.doGenerate({ text: 'Hi' });
 
       expect(restored.modelId).toBe('waffle:0.1-preview');
-      expect(server.calls[0]!.requestUrl).toBe(SPEECH_URL);
-      expect(server.calls[0]!.requestHeaders.authorization).toBe(
-        'Bearer test-api-key',
+      expect(server.calls[0]!.requestHeaders).toMatchObject({
+        authorization: 'Bearer new-key',
+        'x-aniwaffle-client': 'ai-sdk/0.0.0-test',
+      });
+    });
+
+    it.each([
+      { apiKey: 'secret-key' },
+      { apiKey: () => 'secret-key' },
+      { headers: { 'X-Secret': 'secret-key' } },
+    ])('should refuse to store a key or header set in code', settings => {
+      const model = createAniwaffle(settings).speech(
+        'waffle:0.1-preview',
+      ) as AniwaffleSpeechModel;
+
+      expect(() => AniwaffleSpeechModel[WORKFLOW_SERIALIZE](model)).toThrow(
+        /Set the ANIWAFFLE_API_KEY environment variable instead/,
       );
+      expect(JSON.stringify(model)).not.toContain('secret-key');
     });
   });
 });

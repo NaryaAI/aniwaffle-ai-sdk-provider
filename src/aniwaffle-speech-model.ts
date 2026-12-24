@@ -10,13 +10,10 @@ import {
 } from '@ai-sdk/provider';
 import {
   combineHeaders,
-  createBinaryResponseHandler,
-  createJsonResponseHandler,
   lazySchema,
   parseProviderOptions,
   postJsonToApi,
-  resolve,
-  serializeModelOptions,
+  SerializationError,
   toWebSocketUrl,
   withUserAgentSuffix,
   WORKFLOW_DESERIALIZE,
@@ -24,8 +21,18 @@ import {
   zodSchema,
 } from '@ai-sdk/provider-utils';
 import { z } from 'zod/v4';
-import type { AniwaffleConfig } from './aniwaffle-config';
-import { aniwaffleFailedResponseHandler } from './aniwaffle-error';
+import {
+  createRequestHeaders,
+  withoutRedirects,
+  type AniwaffleConfig,
+} from './aniwaffle-config';
+import { createFailedResponseHandler, getSecrets } from './aniwaffle-error';
+import { aniwaffleProviderOptions } from './aniwaffle-model-catalog';
+import {
+  createAudioResponseHandler,
+  createJsonResponseHandler,
+  getMaxAudioBytes,
+} from './aniwaffle-response';
 import type {
   AniwaffleCompatibleSpeechAPITypes,
   AniwaffleNativeFormat,
@@ -38,6 +45,7 @@ import {
 } from './aniwaffle-speech-model-options';
 import type { AniwaffleSpeechModelId } from './aniwaffle-speech-options';
 import { createAniwaffleSpeechStream } from './aniwaffle-speech-stream';
+import { escapeMarkup } from './aniwaffle-speech-text';
 import { VERSION } from './version';
 
 interface AniwaffleSpeechModelConfig extends AniwaffleConfig {
@@ -46,6 +54,7 @@ interface AniwaffleSpeechModelConfig extends AniwaffleConfig {
   };
 }
 
+const MAX_TOKEN_BYTES = 64 * 1024;
 const DEFAULT_VOICE = 'builtin_voice_068'; // Kohana
 
 const NATIVE_FORMATS: Record<string, AniwaffleNativeFormat | undefined> = {
@@ -68,11 +77,16 @@ export class AniwaffleSpeechModel implements StreamingSpeechModelV4 {
     return this.config.provider;
   }
 
+  /** Workflow state is stored, so it must never hold the key or a header. */
   static [WORKFLOW_SERIALIZE](model: AniwaffleSpeechModel) {
-    return serializeModelOptions({
-      modelId: model.modelId,
-      config: model.config,
-    });
+    const { provider, baseURL, headers } = model.config;
+    if (headers != null) {
+      throw new SerializationError({
+        message:
+          'An Aniwaffle model with `apiKey` or `headers` set in code cannot be passed between workflow steps, because they would be stored with the workflow. Set the ANIWAFFLE_API_KEY environment variable instead, or create the model inside the step.',
+      });
+    }
+    return { modelId: model.modelId, config: { provider, baseURL } };
   }
 
   static [WORKFLOW_DESERIALIZE](options: {
@@ -98,14 +112,18 @@ export class AniwaffleSpeechModel implements StreamingSpeechModelV4 {
   // Added here because `ai` sends its own user agent with every call, which
   // would replace one that is set on the provider.
   private async getHeaders(callHeaders?: Record<string, string | undefined>) {
+    const getProviderHeaders =
+      this.config.headers ??
+      createRequestHeaders({ baseURL: this.config.baseURL });
     return withUserAgentSuffix(
-      combineHeaders(await resolve(this.config.headers), callHeaders),
+      combineHeaders(await getProviderHeaders(), callHeaders),
       `aniwaffle-ai-sdk-provider/${VERSION}`,
     );
   }
 
   private async getArgs(options: SpeechModelV4CallOptions) {
-    const { text, voice = DEFAULT_VOICE, outputFormat = 'mp3' } = options;
+    const { voice = DEFAULT_VOICE, outputFormat = 'mp3' } = options;
+    const text = escapeMarkup(options.text);
     const aniwaffleOptions = await parseOptions(options.providerOptions);
     const warnings = getUnsupportedWarnings(options);
 
@@ -151,18 +169,22 @@ export class AniwaffleSpeechModel implements StreamingSpeechModelV4 {
     const currentDate = this.config._internal?.currentDate?.() ?? new Date();
     const { path, requestBody, warnings } = await this.getArgs(options);
 
-    const {
-      value: audio,
-      responseHeaders,
-      rawValue: rawResponse,
-    } = await postJsonToApi({
+    const headers = await this.getHeaders(options.headers);
+    const format =
+      'output_format' in requestBody
+        ? requestBody.output_format
+        : requestBody.response_format;
+
+    const { value: audio, responseHeaders } = await postJsonToApi({
       url: `${this.config.baseURL}${path}`,
-      headers: await this.getHeaders(options.headers),
+      headers,
       body: requestBody,
-      failedResponseHandler: aniwaffleFailedResponseHandler,
-      successfulResponseHandler: createBinaryResponseHandler(),
+      failedResponseHandler: createFailedResponseHandler(getSecrets(headers)),
+      successfulResponseHandler: createAudioResponseHandler(
+        getMaxAudioBytes(format),
+      ),
       abortSignal: options.abortSignal,
-      fetch: this.config.fetch,
+      fetch: withoutRedirects(this.config.fetch),
     });
 
     return {
@@ -173,7 +195,6 @@ export class AniwaffleSpeechModel implements StreamingSpeechModelV4 {
         timestamp: currentDate,
         modelId: this.modelId,
         headers: responseHeaders,
-        body: rawResponse,
       },
       providerMetadata: { aniwaffle: readMetadata(responseHeaders ?? {}) },
     };
@@ -196,20 +217,26 @@ export class AniwaffleSpeechModel implements StreamingSpeechModelV4 {
       // The built-in WebSocket cannot send an Authorization header. A stream
       // token keeps the key out of the URL, and a refused key or an empty
       // balance is reported here with its reason instead of as a failed handshake.
+      const headers = await this.getHeaders(options.headers);
+      const secrets = getSecrets(headers);
       const { value } = await postJsonToApi({
         url: `${this.config.baseURL}/tts/stream-tokens`,
-        headers: await this.getHeaders(options.headers),
+        headers,
         body: {},
-        failedResponseHandler: aniwaffleFailedResponseHandler,
-        successfulResponseHandler: createJsonResponseHandler(streamTokenSchema),
+        failedResponseHandler: createFailedResponseHandler(secrets),
+        successfulResponseHandler: createJsonResponseHandler(
+          streamTokenSchema,
+          MAX_TOKEN_BYTES,
+        ),
         abortSignal: options.abortSignal,
-        fetch: this.config.fetch,
+        fetch: withoutRedirects(this.config.fetch),
       });
 
       return {
         stream: createAniwaffleSpeechStream({
           url: toWebSocketUrl(`${this.config.baseURL}/tts/stream`),
           token: value.token,
+          secrets,
           request,
           text: options.text,
           voice,
@@ -221,8 +248,9 @@ export class AniwaffleSpeechModel implements StreamingSpeechModelV4 {
         response: { timestamp, modelId: this.modelId },
       };
     } catch (error) {
-      // The text stream belongs to the provider once doStream is called.
-      await options.text.cancel(error).catch(() => {});
+      // The text stream belongs to the provider once doStream is called. Not
+      // awaited, because a source may take forever to stop.
+      void options.text.cancel(error).catch(() => {});
       throw error;
     }
   }
@@ -231,13 +259,22 @@ export class AniwaffleSpeechModel implements StreamingSpeechModelV4 {
 async function parseOptions(
   providerOptions: SpeechModelV4CallOptions['providerOptions'],
 ): Promise<AniwaffleSpeechModelOptions> {
-  return (
-    (await parseProviderOptions({
-      provider: 'aniwaffle',
-      providerOptions,
-      schema: aniwaffleSpeechModelOptionsSchema,
-    })) ?? {}
-  );
+  try {
+    return (
+      (await parseProviderOptions({
+        provider: 'aniwaffle',
+        providerOptions,
+        schema: aniwaffleSpeechModelOptionsSchema,
+      })) ?? {}
+    );
+  } catch (cause) {
+    throw new InvalidArgumentError({
+      argument: 'providerOptions',
+      message:
+        'invalid aniwaffle provider options: realtime is true or false, contextId has up to 200 characters, and partnerSessionId has 1 to 200 characters.',
+      cause,
+    });
+  }
 }
 
 function toRequestFields(options: AniwaffleSpeechModelOptions) {
@@ -254,7 +291,8 @@ function toStreamFormat(
   format: SharedV4AudioFormat | undefined,
 ): AniwaffleNativeFormat {
   if (format == null) return 'pcm_24000';
-  const type = format.type.split(';')[0]?.trim().toLowerCase();
+  // JavaScript callers may pass a string, as `generateSpeech` takes it.
+  const type = String(format.type).split(';')[0]?.trim().toLowerCase();
   if (type === 'audio/pcm') {
     const native = NATIVE_FORMATS[`pcm_${format.rate ?? 24000}`];
     if (native) return native;
@@ -271,7 +309,7 @@ function toStreamFormat(
 function getUnsupportedWarnings(
   options: Pick<
     SpeechModelV4CallOptions,
-    'instructions' | 'speed' | 'language'
+    'instructions' | 'speed' | 'language' | 'providerOptions'
   >,
 ): SharedV4Warning[] {
   const warnings: SharedV4Warning[] = [];
@@ -292,6 +330,15 @@ function getUnsupportedWarnings(
       type: 'unsupported',
       feature: 'language',
       details: 'Aniwaffle reads the language from the text.',
+    });
+  }
+  const knownOptions = Object.keys(aniwaffleProviderOptions.speech);
+  for (const option of Object.keys(options.providerOptions?.aniwaffle ?? {})) {
+    if (knownOptions.includes(option)) continue;
+    warnings.push({
+      type: 'unsupported',
+      feature: `providerOptions.aniwaffle.${option}`,
+      details: `Unknown option. The options are ${knownOptions.join(', ')}.`,
     });
   }
   return warnings;
