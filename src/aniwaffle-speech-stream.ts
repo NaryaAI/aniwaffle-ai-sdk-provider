@@ -119,20 +119,19 @@ export function createAniwaffleSpeechStream({
       const sendText = async (socket: WebSocketLike) => {
         const send = (event: Record<string, unknown>) =>
           socket.send(JSON.stringify(event));
-        let sentLength = 0;
-        const prepare = (words: string) => {
-          const spoken = escapeMarkup(words); // what Aniwaffle counts
-          if (sentLength + spoken.length > MAX_TEXT_LENGTH) {
+        const checkLength = (length: number) => {
+          if (length > MAX_TEXT_LENGTH) {
             throw new InvalidArgumentError({
               argument: 'text',
               message: `Aniwaffle speaks up to ${MAX_TEXT_LENGTH} characters per stream. Start another stream for more text.`,
             });
           }
-          return spoken;
         };
+        let received = 0;
+        let sent = 0;
         const speak = (words: string) => {
-          const spoken = prepare(words);
-          sentLength += spoken.length;
+          const spoken = escapeMarkup(words);
+          checkLength((sent += spoken.length));
           if (spoken) send({ event: 'text', text: spoken });
         };
 
@@ -151,9 +150,8 @@ export function createAniwaffleSpeechStream({
               message: `Aniwaffle speaks one voice per stream ("${voice}"), but a text part asks for "${value.voice}".`,
             });
           }
+          checkLength((received += value.text.length));
           waiting += value.text;
-          // Fails now instead of collecting text that can never be sent.
-          if (sentLength + waiting.length > MAX_TEXT_LENGTH) prepare(waiting);
           read = reader.read();
           // Text that is already complete is spoken in one piece, which sounds
           // more natural than separate sentences.

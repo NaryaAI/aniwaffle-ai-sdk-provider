@@ -10,7 +10,7 @@ const MAX_BODY_BYTES = 10_000;
 export async function POST(request: Request) {
   // A missing or invalid length is refused too, before the body is read.
   const length = request.headers.get('content-length');
-  if (!length || !(Number(length) <= MAX_BODY_BYTES)) {
+  if (!length || !/^\d+$/.test(length) || Number(length) > MAX_BODY_BYTES) {
     return new Response('Send up to 10,000 bytes.', { status: 413 });
   }
   const { text, voice } = (await request.json().catch(() => null)) ?? {};

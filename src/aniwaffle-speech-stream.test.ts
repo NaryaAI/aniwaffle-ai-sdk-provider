@@ -291,6 +291,10 @@ describe('AniwaffleSpeechModel.doStream', () => {
 
   it.each([
     ['more text', ['a'.repeat(20_000), 'a']],
+    ['a longer text in one part', ['a'.repeat(19_996) + '[go](example.org)']],
+    ['a longer text in a link', ['a'.repeat(19_996) + '[go](', 'example.org)']],
+    ['more backslashes in sentences', Array(2).fill(`a${'<'.repeat(6_000)}! `)],
+    ['longer links', Array(50).fill(`[](${'a'.repeat(1_000)})`)],
     ['more text with its backslashes', ['<'.repeat(10_001)]],
     ['more text in sentences', ['a'.repeat(15_000) + '! ', 'b'.repeat(5_000)]],
   ])('should refuse %s than one stream may have', async (_, parts) => {
@@ -300,6 +304,20 @@ describe('AniwaffleSpeechModel.doStream', () => {
       /up to 20000 characters per stream/,
     );
     expect(FakeSocket.last.closed).toBe(true);
+  });
+
+  it.each([
+    ['backslashes', ['<'.repeat(10_000)], /^(\\<){10000}$/],
+    ['a link', ['a'.repeat(19_983) + '[go](', 'example.org)'], /^a+go$/],
+  ])('should speak 20,000 characters with %s', async (_, parts, expected) => {
+    const { audioStream } = streamSpeech({ model, text: slowly(...parts) });
+    await Array.fromAsync(audioStream);
+
+    expect(sentText()).toStrictEqual([
+      'start',
+      expect.stringMatching(expected),
+      'stop',
+    ]);
   });
 
   it('should refuse too much text without waiting for its end', async () => {

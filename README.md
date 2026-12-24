@@ -44,7 +44,7 @@ Save this as `speak.ts` in a project with `"type": "module"` in its `package.jso
 
 `speed`, `instructions` and `language` have no effect and return a warning, except `language: 'auto'`. Direct the voice with [tags](https://aniwaffle.com/docs/emotion-tags) in the text.
 
-These tags go to Aniwaffle as you write them. Every other `[`, `<` and `\` is spoken as a character, and so is a tag with a backslash before it. Simple Markdown links, `[words](address)`, are spoken as their words. Other Markdown is not changed. If your language model writes its reasoning into the text, take it out with the AI SDK's [`extractReasoningMiddleware`](https://ai-sdk.dev/docs/reference/ai-sdk-core/extract-reasoning-middleware).
+These tags go to Aniwaffle as you write them. Every other `[`, `<` and `\` is spoken as a character, and so is a tag with a backslash before it. Simple Markdown links and images are spoken as their label or alt text. If the address has spaces or a title, they are spoken as written. If your language model writes its reasoning into the text, take it out with the AI SDK's [`extractReasoningMiddleware`](https://ai-sdk.dev/docs/reference/ai-sdk-core/extract-reasoning-middleware).
 
 ## Choose a voice
 
@@ -82,7 +82,7 @@ for await (const chunk of audioStream) {
 `outputFormat` can be `{ type: 'audio/pcm', rate: 24000 }` (also 44100 or 48000) or `{ type: 'audio/aac' }`.
 
 - A sentence is sent early once it is clearly over: a full stop needs a space after it, and open tags need their closing tag. Text that is already there is sent in one piece.
-- One stream takes up to 20,000 characters, counted with the backslashes added before brackets, and one voice.
+- One stream takes one voice and up to 20,000 characters. The limit applies twice: to the text as you write it, and to what is sent, with the backslashes added before brackets.
 - Streaming uses the global `WebSocket`. Your `headers` and `fetch` apply to the HTTP request before it, not to the WebSocket. The same goes for the `X-Aniwaffle-Client` header, which tells Aniwaffle that a request comes from this package and its version.
 
 There is a small Next.js page for local use in the repository, in [examples/nextjs](https://github.com/NaryaAI/aniwaffle-ai-sdk-provider/tree/main/examples/nextjs). The npm package does not contain it.
@@ -136,7 +136,7 @@ When Aniwaffle refuses a request, you get an `APICallError`. Its message is the 
 
 - The Free plan accepts 500 characters per request and paid plans 20,000. Split longer text at sentence ends.
 - `generateSpeech` retries on its own. The provider sends the same `Idempotency-Key` with every retry of a call, so Aniwaffle charges for the line only once, even when its first answer got lost. After a `410`, the result is gone: the provider stops and tells you.
-- A workflow that runs a whole step again makes a new call. Give it your own key, made outside the step, such as `` headers: { 'Idempotency-Key': `welcome-${runId}` } ``. For 24 hours, the same key with the same request returns the same audio.
+- A workflow that runs a whole step again makes a new call. Give it your own key, made outside the step, such as `` headers: { 'Idempotency-Key': `welcome-${runId}` } ``. A completed, available result can be replayed for 24 hours with the same key and body. A pending request can return `409`, a changed body conflicts with `409`, and a failed or expired result returns `410`.
 - `generateSpeech` and `listVoices` have no time limit of their own. Pass `abortSignal: AbortSignal.timeout(60_000)` to set one. A stream fails when it does not open within 30 seconds, or when Aniwaffle sends nothing for 60 seconds after the last text.
 
 ## Development

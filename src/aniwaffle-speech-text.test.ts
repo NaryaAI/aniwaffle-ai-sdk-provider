@@ -13,6 +13,7 @@ describe('escapeMarkup', () => {
     ['Dear <name>, </b>', 'Dear \\<name>, \\</b>'],
     ['Say \\<happy> or \\[laughing]', 'Say \\<happy> or \\[laughing]'],
     ['[laughing](twice) ha', '[laughing](twice) ha'],
+    ['Look![laughing](twice)', 'Look![laughing](twice)'],
     ['[Tuesday](bring your passport)', '\\[Tuesday](bring your passport)'],
     ['[Go](https://a.b/Go_(game)?x=1) now', 'Go now'],
     ['See [1] and list[0]', 'See \\[1] and list\\[0]'],

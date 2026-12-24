@@ -6,7 +6,7 @@ const SOUNDS =
 
 const ESCAPE = String.raw`\\[[\]<>\\]`;
 const SPAN_TAG = `</?(?:${SPANS})>`;
-const WORDS = String.raw`!?\[([^[\]\n]*)\]`;
+const WORDS = String.raw`!?\[(?!(?:${SOUNDS})\])([^[\]\n]*)\]`; // not a sound
 const TARGET = String.raw`[^()\s]*(?:\([^()\s]*\)[^()\s]*)*`; // one level of parentheses
 
 const ESCAPE_OR_TAG = new RegExp(`${ESCAPE}|${SPAN_TAG}`, 'g');

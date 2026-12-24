@@ -221,10 +221,9 @@ export class AniwaffleSpeechModel implements StreamingSpeechModelV4 {
       const message = 'The Aniwaffle stream did not open within 30 seconds.';
       setup.abort(new APICallError({ message, url, requestBodyValues: {} }));
     }, 30_000);
-    const abortSignal = AbortSignal.any([
-      setup.signal,
-      options.abortSignal ?? setup.signal,
-    ]);
+    const abortSignal = options.abortSignal
+      ? AbortSignal.any([setup.signal, options.abortSignal])
+      : setup.signal;
     try {
       const timestamp = new Date();
       const aniwaffleOptions = await parseOptions(options.providerOptions);
