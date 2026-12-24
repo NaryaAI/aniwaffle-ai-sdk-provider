@@ -1,0 +1,74 @@
+{
+  "name": "@aniwaffle/ai-sdk-provider",
+  "version": "0.1.0",
+  "description": "Aniwaffle text-to-speech provider for the AI SDK",
+  "keywords": [
+    "ai",
+    "ai-sdk",
+    "ai-sdk-provider",
+    "aniwaffle",
+    "anime",
+    "japanese",
+    "speech",
+    "text-to-speech",
+    "tts"
+  ],
+  "homepage": "https://github.com/NaryaAI/aniwaffle-ai-sdk-provider#readme",
+  "bugs": {
+    "url": "https://github.com/NaryaAI/aniwaffle-ai-sdk-provider/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NaryaAI/aniwaffle-ai-sdk-provider.git"
+  },
+  "license": "BSD-2-Clause",
+  "author": "Aniwaffle",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "src",
+    "!src/**/*.test.ts"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsdown",
+    "prepack": "tsdown",
+    "test": "pnpm test:node && pnpm test:edge",
+    "test:node": "vitest --config vitest.node.config.js --run",
+    "test:edge": "vitest --config vitest.edge.config.js --run",
+    "type-check": "tsc"
+  },
+  "dependencies": {
+    "@ai-sdk/provider": "^4.0.43",
+    "@ai-sdk/provider-utils": "^5.0.99"
+  },
+  "peerDependencies": {
+    "zod": "^3.25.76 || ^4.1.8"
+  },
+  "devDependencies": {
+    "@ai-sdk/test-server": "^2.0.5",
+    "@edge-runtime/vm": "^5.0.0",
+    "@types/node": "^22.19.19",
+    "ai": "^7.1.20",
+    "tsdown": "^0.23.10",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.11",
+    "zod": "^4.4.3"
+  },
+  "packageManager": "pnpm@12.30.1"
+}
