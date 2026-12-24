@@ -1,20 +1,32 @@
-const TAG = /<\/?[a-z]+(?::[a-z]+)*>/g;
-const ESCAPE_OR_TAG = /\\[[\]<>\\]|<(\/?)[a-z]+(?::[a-z]+)*>/g;
+// https://aniwaffle.com/docs/emotion-tags
+const SPANS =
+  'happy|sad|angry|afraid|disgusted|surprised|embarrassed|aroused|whispering|shouting|center|(?:left|right):(?:near|far)';
+const SOUNDS =
+  'sighing|gasping|panting|sniffing|laughing|groaning|crying|coughing|licking';
 
-const LINK = /!?\[[^[\]\n]*\]\([^()\n]*\)/g;
-const UNFINISHED_LINK = /!?\[[^[\]\n]*(?:\](?:\([^()\n]*)?)?$/;
+const ESCAPE = String.raw`\\[[\]<>\\]`;
+const SPAN_TAG = `</?(?:${SPANS})>`;
+const WORDS = String.raw`!?\[([^[\]\n]*)\]`;
+const TARGET = String.raw`[^()\s]*(?:\([^()\s]*\)[^()\s]*)*`; // one level of parentheses
+
+const ESCAPE_OR_TAG = new RegExp(`${ESCAPE}|${SPAN_TAG}`, 'g');
+const LINK = new RegExp(String.raw`${WORDS}\(${TARGET}\)`, 'g');
+const UNFINISHED_LINK = new RegExp(
+  String.raw`!?\[[^[\]\n]*(?:\](?:\(${TARGET}(?:\([^()\s]*)?)?)?$`,
+);
 
 const SENTENCE_END =
   /(?:[。！？!?…\n]|\.(?=\s))(?:[」』）)"'”’\s]|<\/[a-z:]+>)*/giu;
 
-// In this order: an escape, a link, a sound tag, a paired tag, a stray character.
-const MARKUP =
-  /\\[[\]<>\\]|!?\[([^[\]\n]*)\]\([^()\n]*\)|\[[a-z]+\]|<\/?[a-z]+(?::[a-z]+)*>|[\\[<]/g;
+// In this order: an escape, a tag, a link, a stray character.
+const MARKUP = new RegExp(
+  String.raw`${ESCAPE}|${SPAN_TAG}|\[(?:${SOUNDS})\]|${LINK.source}|[\\[<]`,
+  'g',
+);
 
 /**
  * Aniwaffle refuses a request with brackets it does not know. Links become
  * their words, and other `[`, `<` and `\` are escaped, so that they are spoken.
- * Everything with the shape of a tag stays, and Aniwaffle checks it.
  */
 export function escapeMarkup(text: string): string {
   return text.replace(MARKUP, (match, label: string | undefined) => {
@@ -23,9 +35,11 @@ export function escapeMarkup(text: string): string {
   });
 }
 
-/** Whether there is a word or a sound tag, not only spaces and punctuation. */
-export function hasSpeech(text: string): boolean {
-  return /[\p{L}\p{N}]/u.test(text.replace(TAG, ''));
+/** Where the first word or sound tag is, or -1 for spaces and punctuation. */
+export function findSpeech(text: string): number {
+  return text
+    .replace(ESCAPE_OR_TAG, match => ' '.repeat(match.length))
+    .search(/[\p{L}\p{N}]/u);
 }
 
 /**
@@ -33,9 +47,7 @@ export function hasSpeech(text: string): boolean {
  * at a `flush`, which needs words to say and every paired tag closed.
  */
 export function takeSentences(text: string): { ready: string; rest: string } {
-  const firstWord = text
-    .replace(TAG, tag => ' '.repeat(tag.length))
-    .search(/[\p{L}\p{N}]/u);
+  const firstWord = findSpeech(text);
   const unfinishedLink = text.search(UNFINISHED_LINK);
   const tags = [...text.matchAll(ESCAPE_OR_TAG)];
   const links = [...text.matchAll(LINK)];
@@ -51,8 +63,8 @@ export function takeSentences(text: string): { ready: string; rest: string } {
     for (; nextTag < tags.length; nextTag++) {
       const tag = tags[nextTag]!;
       if (tag.index >= candidate) break;
-      if (tag[1] === '') depth++;
-      if (tag[1] === '/') depth = Math.max(0, depth - 1);
+      if (tag[0].startsWith('</')) depth = Math.max(0, depth - 1);
+      else if (tag[0].startsWith('<')) depth++;
     }
     for (; nextLink < links.length; nextLink++) {
       const link = links[nextLink]!;

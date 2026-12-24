@@ -12,6 +12,8 @@ import { z } from 'zod/v4';
 
 const MAX_ERROR_BYTES = 64 * 1024;
 const MAX_DETAIL_LENGTH = 500;
+const GONE_HINT =
+  ' This line may already have been charged. To order it again, make a new call, with a new Idempotency-Key if you set one.';
 
 // https://aniwaffle.com/docs/errors
 export const aniwaffleErrorDataSchema = lazySchema(() =>
@@ -100,18 +102,22 @@ export const createFailedResponseHandler =
       // Too large or cut off: the status still says what happened.
     }
 
+    const isGone = response.status === 410; // the result of a repeated request
     const responseHeaders = extractResponseHeaders(response);
     return {
       responseHeaders,
       value: new APICallError({
-        message: data ? errorMessage(data) : statusMessage(response.status),
+        message:
+          (data ? errorMessage(data) : statusMessage(response.status)) +
+          (isGone ? GONE_HINT : ''),
         url,
         requestBodyValues,
         statusCode: response.status,
         responseHeaders,
         data,
         // Without an answer from the API, the AI SDK decides by status.
-        ...(data?.retryable != null && { isRetryable: data.retryable }),
+        ...(!isGone &&
+          data?.retryable != null && { isRetryable: data.retryable }),
       }),
     };
   };

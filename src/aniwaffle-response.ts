@@ -48,8 +48,7 @@ export const createAudioResponseHandler =
   (maxBytes: number): ResponseHandler<Uint8Array> =>
   async context => {
     const { response } = context;
-    const type = response.headers.get('content-type');
-    if (type && !/^audio\//i.test(type)) {
+    if (!/^audio\//i.test(response.headers.get('content-type') ?? '')) {
       await cancelResponseBody(response);
       throw unusableAnswer(
         context,

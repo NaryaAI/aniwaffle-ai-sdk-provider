@@ -46,6 +46,13 @@ function isAniwaffleAddress(baseURL: string): boolean {
       message: 'baseURL must start with https://, except on localhost.',
     });
   }
+  if (url.username || url.password || /[?#]/.test(baseURL)) {
+    throw new InvalidArgumentError({
+      argument: 'baseURL',
+      message:
+        'baseURL must not contain a user name, a password, a query or a fragment. Pass a key as `apiKey`.',
+    });
+  }
   return ANIWAFFLE_ORIGINS.includes(url.origin);
 }
 
@@ -59,9 +66,9 @@ export function createRequestHeaders({
   apiKey?: Resolvable<string> | undefined;
   headers?: Record<string, string | undefined> | undefined;
 }): () => Promise<SharedV4Headers> {
+  const isAniwaffle = isAniwaffleAddress(baseURL); // before a model keeps it
   return async () => {
-    const isAniwaffle = isAniwaffleAddress(baseURL);
-    const passedKey = (await resolve(apiKey)) || undefined;
+    const passedKey = await resolve(apiKey);
     if (!isAniwaffle && passedKey == null) {
       throw new LoadAPIKeyError({
         message:

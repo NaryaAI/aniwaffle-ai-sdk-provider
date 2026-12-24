@@ -8,13 +8,14 @@ const MAX_CHARACTERS = 500;
 const MAX_BODY_BYTES = 10_000;
 
 export async function POST(request: Request) {
-  // A body without a length is refused too.
-  if (!(Number(request.headers.get('content-length')) <= MAX_BODY_BYTES)) {
-    return new Response('The request is too large.', { status: 413 });
+  // A missing or invalid length is refused too, before the body is read.
+  const length = request.headers.get('content-length');
+  if (!length || !(Number(length) <= MAX_BODY_BYTES)) {
+    return new Response('Send up to 10,000 bytes.', { status: 413 });
   }
-  const { text, voice } = await request.json();
+  const { text, voice } = (await request.json().catch(() => null)) ?? {};
   if (typeof text !== 'string' || text.length > MAX_CHARACTERS) {
-    return new Response(`Use up to ${MAX_CHARACTERS} characters.`, {
+    return new Response(`Send a text of up to ${MAX_CHARACTERS} characters.`, {
       status: 400,
     });
   }

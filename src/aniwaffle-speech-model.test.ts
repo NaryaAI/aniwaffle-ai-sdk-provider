@@ -4,7 +4,7 @@ import {
 } from '@ai-sdk/provider-utils';
 import { createTestServer } from '@ai-sdk/test-server/with-vitest';
 import { generateSpeech } from 'ai';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createAniwaffle } from './aniwaffle-provider';
 import { AniwaffleSpeechModel } from './aniwaffle-speech-model';
 
@@ -76,11 +76,11 @@ describe('AniwaffleSpeechModel', () => {
       prepareAudioResponse(SPEECH_URL);
 
       await model.doGenerate({
-        text: 'Press [Enter]. <happy>Done!</happy>',
+        text: 'Press [enter]. <happy>Done!</happy>',
       });
 
       expect(await server.calls[0]!.requestBodyJson).toMatchObject({
-        input: 'Press \\[Enter]. <happy>Done!</happy>',
+        input: 'Press \\[enter]. <happy>Done!</happy>',
       });
     });
 
@@ -238,19 +238,19 @@ describe('AniwaffleSpeechModel', () => {
 
     it('should include the request and response data', async () => {
       prepareAudioResponse(SPEECH_URL, { 'x-request-id': 'rq_1' });
-      const testDate = new Date(0);
+      vi.useFakeTimers({ now: 0, toFake: ['Date'] });
       const model = new AniwaffleSpeechModel('waffle:0.1-preview', {
         provider: 'test-provider',
         baseURL: 'https://aniwaffle.com/v1',
         headers: async () => ({}),
-        _internal: { currentDate: () => testDate },
       });
 
       const { request, response } = await model.doGenerate({ text: 'Hi' });
+      vi.useRealTimers();
 
       expect(JSON.parse(request!.body as string).input).toBe('Hi');
       expect(response).toMatchObject({
-        timestamp: testDate,
+        timestamp: new Date(0),
         modelId: 'waffle:0.1-preview',
         headers: { 'x-request-id': 'rq_1' },
       });
@@ -259,12 +259,15 @@ describe('AniwaffleSpeechModel', () => {
     it.each([
       ['a web page', 'text/html', '<html>secret</html>', /not audio/],
       ['json', 'application/json', '{"a":"secret"}', /not audio/],
+      ['a file without a type', undefined, '<html>secret</html>', /not audio/],
       ['an empty file', 'audio/mpeg', '', /no audio/],
     ])('should refuse %s', async (_, type, body, message) => {
       const provider = createAniwaffle({
         apiKey: 'test-api-key',
         fetch: async () =>
-          new Response(body, { headers: { 'content-type': type } }),
+          new Response(new TextEncoder().encode(body), {
+            headers: type ? { 'content-type': type } : {},
+          }),
       });
 
       const error = await Promise.resolve(
@@ -331,26 +334,6 @@ describe('AniwaffleSpeechModel', () => {
       expect(audio.mediaType).toBe('audio/mpeg');
     });
 
-    it('should retry a busy answer', async () => {
-      server.urls[SPEECH_URL].response = [
-        {
-          type: 'error',
-          status: 429,
-          headers: { 'retry-after-ms': '1' },
-          body: JSON.stringify({ code: 'rate_limited', retryable: true }),
-        },
-        {
-          type: 'binary',
-          headers: { 'content-type': 'audio/mpeg' },
-          body: Buffer.from([0xff, 0xfb, 0x90, 0x64]),
-        },
-      ];
-
-      await generateSpeech({ model, text: 'Hi' });
-
-      expect(server.calls).toHaveLength(2);
-    });
-
     it('should not repeat a request that the api calls final', async () => {
       server.urls[SPEECH_URL].response = {
         type: 'error',
@@ -362,6 +345,94 @@ describe('AniwaffleSpeechModel', () => {
         /internal_error/,
       );
       expect(server.calls).toHaveLength(1);
+    });
+  });
+
+  // Aniwaffle charges once for each key, also when its answer gets lost.
+  describe('idempotency key', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const lost = () => {
+      const cause = Object.assign(new Error('reset'), { code: 'ECONNRESET' });
+      throw new TypeError('fetch failed', { cause });
+    };
+
+    /** Answers with the failures first, then with audio. */
+    const createShop = (...failures: (() => Response)[]) => {
+      const keys: (string | null)[] = [];
+      const provider = createAniwaffle({
+        apiKey: 'test-api-key',
+        fetch: async (_, init) => {
+          keys.push(new Headers(init!.headers).get('idempotency-key'));
+          return (
+            failures.shift()?.() ??
+            new Response(new Uint8Array([0xff, 0xfb, 0x90, 0x64]), {
+              headers: { 'content-type': 'audio/mpeg' },
+            })
+          );
+        },
+      });
+      const model = provider.speech('waffle:0.1-preview');
+      const order = async (headers?: Record<string, string>) => {
+        const result = generateSpeech({ model, text: 'Hi', headers }).then(
+          () => 'spoken',
+          error => error,
+        );
+        await vi.runAllTimersAsync();
+        return result;
+      };
+      return { keys, model, order };
+    };
+
+    it.each([
+      ['a lost answer', lost],
+      ['a gateway error', () => new Response('<html>', { status: 502 })],
+      ['a busy answer', () => new Response('{}', { status: 429 })],
+    ])('should stay the same after %s', async (_, fail) => {
+      const { keys, order } = createShop(fail, fail);
+
+      expect(await order()).toBe('spoken');
+
+      expect(keys).toHaveLength(3);
+      expect(keys[0]).toMatch(/^[\da-f-]{36}$/);
+      expect(new Set(keys).size).toBe(1);
+    });
+
+    it('should be new for every call', async () => {
+      const { keys, model, order } = createShop();
+      const headers = {};
+
+      await order(headers);
+      await order(headers);
+      await model.doGenerate({ text: 'Hi' });
+      await model.doGenerate({ text: 'Hi' });
+
+      expect(new Set(keys).size).toBe(4);
+    });
+
+    it('should be the one of the caller', async () => {
+      const { keys, order } = createShop(lost);
+
+      await order({ 'Idempotency-Key': 'run-7' });
+
+      expect(keys).toStrictEqual(['run-7', 'run-7']);
+    });
+
+    it('should not be used again when its result is gone', async () => {
+      const body = { code: 'gone', detail: 'It expired.', retryable: true };
+      const { keys, order } = createShop(lost, () =>
+        Response.json(body, { status: 410 }),
+      );
+
+      expect((await order()).lastError.message).toBe(
+        'It expired. (gone) This line may already have been charged. To order it again, make a new call, with a new Idempotency-Key if you set one.',
+      );
+      expect(keys).toHaveLength(2);
     });
   });
 

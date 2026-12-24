@@ -27,16 +27,12 @@ describe('createRequestHeaders', () => {
   it.each([
     'https://proxy.example/v1',
     'https://aniwaffle.com.example/v1',
-    'https://aniwaffle.com@proxy.example/v1',
     'https://aniwaffle.com:8443/v1',
     'http://localhost:8080/v1',
   ])('should keep the environment key from %s', async baseURL => {
     await expect(createRequestHeaders({ baseURL })()).rejects.toThrow(
       /Pass apiKey together with another baseURL/,
     );
-    await expect(
-      createRequestHeaders({ baseURL, apiKey: '' })(),
-    ).rejects.toThrow(/Pass apiKey together with another baseURL/);
   });
 
   it.each([
@@ -55,11 +51,24 @@ describe('createRequestHeaders', () => {
     ['http://proxy.example/v1', /must start with https/],
     ['ftp://localhost/v1', /must start with https/],
     ['aniwaffle.com/v1', /not a valid URL/],
-  ])('should refuse %s', async (baseURL, message) => {
-    await expect(
-      createRequestHeaders({ baseURL, apiKey: 'own-key' })(),
-    ).rejects.toThrow(message);
+    ['https://aniwaffle.com@proxy.example/v1', /must not contain a user name/],
+    ['https://me:secret@proxy.example/v1', /must not contain a user name/],
+    ['https://aniwaffle.com/v1?token=secret', /must not contain a user name/],
+    ['https://aniwaffle.com/v1#secret', /must not contain a user name/],
+  ])('should refuse %s at once', (baseURL, message) => {
+    const create = () => createRequestHeaders({ baseURL, apiKey: 'own-key' });
+    expect(create).toThrow(message);
+    expect(create).not.toThrow(/secret/);
   });
+
+  it.each(['', () => '', async () => ''])(
+    'should not use the environment key in place of an empty one',
+    async apiKey => {
+      await expect(
+        createRequestHeaders({ baseURL: 'https://aniwaffle.com/v1', apiKey })(),
+      ).rejects.toThrow(/^The Aniwaffle API key is empty, or/);
+    },
+  );
 
   it.each([
     ' secret',

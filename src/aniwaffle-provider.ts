@@ -44,10 +44,7 @@ export type AniwaffleVoice = {
 };
 
 export interface AniwaffleProvider extends ProviderV4 {
-  (
-    modelId: AniwaffleSpeechModelId,
-    settings?: {},
-  ): {
+  (modelId: AniwaffleSpeechModelId): {
     speech: AniwaffleTypedModel<
       AniwaffleSpeechModel,
       AniwaffleSpeechModelOptions

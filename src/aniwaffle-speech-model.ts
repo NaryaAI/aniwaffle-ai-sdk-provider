@@ -1,4 +1,5 @@
 import {
+  APICallError,
   InvalidArgumentError,
   type Experimental_SpeechModelV4StreamOptions as SpeechModelV4StreamOptions,
   type Experimental_SpeechModelV4StreamResult as SpeechModelV4StreamResult,
@@ -48,12 +49,6 @@ import { createAniwaffleSpeechStream } from './aniwaffle-speech-stream';
 import { escapeMarkup } from './aniwaffle-speech-text';
 import { VERSION } from './version';
 
-interface AniwaffleSpeechModelConfig extends AniwaffleConfig {
-  _internal?: {
-    currentDate?: () => Date;
-  };
-}
-
 const MAX_TOKEN_BYTES = 64 * 1024;
 const DEFAULT_VOICE = 'builtin_voice_068'; // Kohana
 
@@ -69,6 +64,20 @@ const NATIVE_FORMATS: Record<string, AniwaffleNativeFormat | undefined> = {
 const streamTokenSchema = lazySchema(() =>
   zodSchema(z.object({ token: z.string() })),
 );
+
+/**
+ * `generateSpeech` repeats a request whose answer got lost, and Aniwaffle may
+ * have charged for it by then. All attempts of one call pass the same headers
+ * object, so they find the same key here, and Aniwaffle charges only once.
+ */
+const idempotencyKeys = new WeakMap<object, Map<string, string>>();
+
+function getIdempotencyKey(body: string, callHeaders: object = {}): string {
+  const keys = idempotencyKeys.get(callHeaders) ?? new Map<string, string>();
+  const key = keys.get(body) ?? crypto.randomUUID();
+  idempotencyKeys.set(callHeaders, keys.set(body, key));
+  return key;
+}
 
 export class AniwaffleSpeechModel implements StreamingSpeechModelV4 {
   readonly specificationVersion = 'v4';
@@ -91,14 +100,14 @@ export class AniwaffleSpeechModel implements StreamingSpeechModelV4 {
 
   static [WORKFLOW_DESERIALIZE](options: {
     modelId: AniwaffleSpeechModelId;
-    config: AniwaffleSpeechModelConfig;
+    config: AniwaffleConfig;
   }) {
     return new AniwaffleSpeechModel(options.modelId, options.config);
   }
 
   constructor(
     readonly modelId: AniwaffleSpeechModelId,
-    private readonly config: AniwaffleSpeechModelConfig,
+    private readonly config: AniwaffleConfig,
   ) {
     // The MP3 endpoint would quietly use the workspace's default model instead.
     if (!modelId.startsWith('waffle:')) {
@@ -166,10 +175,12 @@ export class AniwaffleSpeechModel implements StreamingSpeechModelV4 {
   async doGenerate(
     options: SpeechModelV4CallOptions,
   ): Promise<SpeechModelV4Result> {
-    const currentDate = this.config._internal?.currentDate?.() ?? new Date();
+    const timestamp = new Date();
     const { path, requestBody, warnings } = await this.getArgs(options);
 
+    const body = JSON.stringify(requestBody);
     const headers = await this.getHeaders(options.headers);
+    headers['idempotency-key'] ??= getIdempotencyKey(body, options.headers);
     const format =
       'output_format' in requestBody
         ? requestBody.output_format
@@ -190,9 +201,9 @@ export class AniwaffleSpeechModel implements StreamingSpeechModelV4 {
     return {
       audio,
       warnings,
-      request: { body: JSON.stringify(requestBody) },
+      request: { body },
       response: {
-        timestamp: currentDate,
+        timestamp,
         modelId: this.modelId,
         headers: responseHeaders,
       },
@@ -203,8 +214,19 @@ export class AniwaffleSpeechModel implements StreamingSpeechModelV4 {
   async doStream(
     options: SpeechModelV4StreamOptions,
   ): Promise<SpeechModelV4StreamResult> {
+    const url = `${this.config.baseURL}/tts/stream`;
+    // One deadline from the token request to the open socket, which clears it.
+    const setup = new AbortController();
+    const setupTimer = setTimeout(() => {
+      const message = 'The Aniwaffle stream did not open within 30 seconds.';
+      setup.abort(new APICallError({ message, url, requestBodyValues: {} }));
+    }, 30_000);
+    const abortSignal = AbortSignal.any([
+      setup.signal,
+      options.abortSignal ?? setup.signal,
+    ]);
     try {
-      const timestamp = this.config._internal?.currentDate?.() ?? new Date();
+      const timestamp = new Date();
       const aniwaffleOptions = await parseOptions(options.providerOptions);
       const voice = options.voice ?? DEFAULT_VOICE;
       const request: AniwaffleSpeechRequest = {
@@ -228,26 +250,28 @@ export class AniwaffleSpeechModel implements StreamingSpeechModelV4 {
           streamTokenSchema,
           MAX_TOKEN_BYTES,
         ),
-        abortSignal: options.abortSignal,
+        abortSignal,
         fetch: withoutRedirects(this.config.fetch),
       });
 
       return {
         stream: createAniwaffleSpeechStream({
-          url: toWebSocketUrl(`${this.config.baseURL}/tts/stream`),
+          url: toWebSocketUrl(url),
           token: value.token,
           secrets,
           request,
           text: options.text,
           voice,
           warnings: getUnsupportedWarnings(options),
-          abortSignal: options.abortSignal,
+          abortSignal,
+          setupTimer,
           includeRawChunks: options.includeRawChunks,
         }),
         request: { body: request },
         response: { timestamp, modelId: this.modelId },
       };
     } catch (error) {
+      clearTimeout(setupTimer);
       // The text stream belongs to the provider once doStream is called. Not
       // awaited, because a source may take forever to stop.
       void options.text.cancel(error).catch(() => {});
