@@ -1,10 +1,10 @@
 # Aniwaffle provider for the AI SDK
 
-[Aniwaffle](https://aniwaffle.com) text-to-speech for the [AI SDK](https://ai-sdk.dev): anime-style character voices in English and Japanese that act out tags such as `<happy>…</happy>` and `[laughing]`.
+[Aniwaffle](https://aniwaffle.com?utm_source=github&utm_medium=referral&utm_campaign=integration-ai-sdk-provider-en) text-to-speech for the [AI SDK](https://ai-sdk.dev): anime-style character voices in English and Japanese that act out tags such as `<happy>…</happy>` and `[laughing]`.
 
 ## Install
 
-You need Node.js 22 or later, AI SDK 7 and an [Aniwaffle API key](https://aniwaffle.com/app/keys).
+You need Node.js 22 or later, AI SDK 7 and an [Aniwaffle API key](https://aniwaffle.com/app/keys?utm_source=github&utm_medium=referral&utm_campaign=integration-ai-sdk-provider-en).
 
 ```bash
 npm install ai @aniwaffle/ai-sdk-provider
@@ -42,7 +42,7 @@ Save this as `speak.ts` in a project with `"type": "module"` in its `package.jso
 | `voice` | A voice ID. Default: `builtin_voice_068` (Kohana) |
 | `outputFormat` | `mp3` (default), `wav`, `aac`, `pcm` (24 kHz), `pcm_44100` or `pcm_48000`. The stereo model has no `aac`. |
 
-`speed`, `instructions` and `language` have no effect and return a warning, except `language: 'auto'`. Direct the voice with [tags](https://aniwaffle.com/docs/emotion-tags) in the text.
+`speed`, `instructions` and `language` have no effect and return a warning, except `language: 'auto'`. Direct the voice with [tags](https://aniwaffle.com/docs/emotion-tags?utm_source=github&utm_medium=referral&utm_campaign=integration-ai-sdk-provider-en) in the text.
 
 These tags go to Aniwaffle as you write them. Every other `[`, `<` and `\` is spoken as a character, and so is a tag with a backslash before it. Simple Markdown links and images are spoken as their label or alt text. If the address has spaces or a title, they are spoken as written. If your language model writes its reasoning into the text, take it out with the AI SDK's [`extractReasoningMiddleware`](https://ai-sdk.dev/docs/reference/ai-sdk-core/extract-reasoning-middleware).
 
@@ -125,7 +125,7 @@ You can also set `headers` and `fetch`.
 
 ## Errors
 
-When Aniwaffle refuses a request, you get an `APICallError`. Its message is the reason Aniwaffle gives, and `error.data.code` is one of these [error codes](https://aniwaffle.com/docs/errors). Other problems look different:
+When Aniwaffle refuses a request, you get an `APICallError`. Its message is the reason Aniwaffle gives, and `error.data.code` is one of these [error codes](https://aniwaffle.com/docs/errors?utm_source=github&utm_medium=referral&utm_campaign=integration-ai-sdk-provider-en). Other problems look different:
 
 | Problem | Error |
 | --- | --- |
