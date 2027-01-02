@@ -38,9 +38,9 @@ Save this as `speak.ts` in a project with `"type": "module"` in its `package.jso
 
 | Setting | Values |
 | --- | --- |
-| `model` | `waffle:0.1-flash-preview`, `waffle:0.1-preview` (stronger acting) or `waffle:0.1-stereo-preview` (two channels, position tags) |
+| `model` | `waffle:0.1-flash-preview`, `waffle:0.1-preview` (stronger acting) or `waffle:1.0-asmr` (Waffle ASMR: two channels, position tags) |
 | `voice` | A voice ID. Default: `builtin_voice_068` (Kohana) |
-| `outputFormat` | `mp3` (default), `wav`, `aac`, `pcm` (24 kHz), `pcm_44100` or `pcm_48000`. The stereo model has no `aac`. |
+| `outputFormat` | `mp3` (default), `wav`, `aac`, `pcm` (24 kHz), `pcm_44100` or `pcm_48000`. Waffle ASMR has no `aac`. |
 
 `speed`, `instructions` and `language` have no effect and return a warning, except `language: 'auto'`. Direct the voice with [tags](https://aniwaffle.com/docs/emotion-tags?utm_source=github&utm_medium=referral&utm_campaign=integration-ai-sdk-provider-en) in the text.
 

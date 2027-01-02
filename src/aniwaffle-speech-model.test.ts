@@ -126,7 +126,7 @@ describe('AniwaffleSpeechModel', () => {
       prepareAudioResponse(TTS_URL);
 
       const { warnings } = await provider
-        .speech('waffle:0.1-stereo-preview')
+        .speech('waffle:1.0-asmr')
         .doGenerate({
           voice: 'v1',
           text: 'Hi',
@@ -142,7 +142,7 @@ describe('AniwaffleSpeechModel', () => {
 
       expect(warnings).toStrictEqual([]);
       expect(await server.calls[0]!.requestBodyJson).toStrictEqual({
-        model: 'waffle:0.1-stereo-preview',
+        model: 'waffle:1.0-asmr',
         voice_id: 'v1',
         text: 'Hi',
         output_format: 'pcm_48000',

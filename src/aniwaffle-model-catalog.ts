@@ -24,7 +24,7 @@ export const aniwaffleProviderOptions = {
 export const aniwaffleSpeechModelIds = [
   'waffle:0.1-flash-preview',
   'waffle:0.1-preview',
-  'waffle:0.1-stereo-preview',
+  'waffle:1.0-asmr',
 ] as const;
 
 const condition = 'aac and pcm output, and streams.';

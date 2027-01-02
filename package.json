@@ -1,6 +1,6 @@
 {
   "name": "@aniwaffle/ai-sdk-provider",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Aniwaffle text-to-speech provider for the AI SDK",
   "keywords": [
     "ai",
